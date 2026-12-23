@@ -44,7 +44,7 @@ Resources:`;for(let t of c){if(!t||typeof t!=`string`)throw Error(`@supabase/aut
 <dialog id="projects"><div class="row"><h3>Мои проекты</h3><button class="push" onclick="this.closest('dialog').close()">Закрыть</button></div>
 <p>Фото и разметка сохраняются только в этом браузере. Очистка данных сайта удалит проекты.</p>
 <div class="row"><input id="projectName" maxlength="70" aria-label="Название проекта"><button id="saveProject">Сохранить</button></div>
-<hr><button class="green" id="newProject">＋ Новый проект</button><p id="account"></p><button id="legacy">Импорт старых проектов</button><div id="savedList"></div></dialog>
+<hr><button class="green" id="newProject">＋ Новый проект</button><p id="account"></p><button id="legacy">Импорт старых проектов</button><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:12px"><button id="backup">Скачать все проекты</button><button onclick="$('archive').click()">Импорт из файла</button><input id="archive" type="file" accept=".matchcut" hidden></div><div id="savedList"></div></dialog>
 <main><section><div class="pair"><div class="pane"><strong>Совмещение</strong><div id="stage"><canvas id="editor"></canvas></div></div><div class="pane"><strong>Результат</strong><div class="output"><canvas id="result"></canvas></div></div></div><div id="hint"></div></section>
 <aside><h3 id="refTitle"></h3><button id="assign" style="width:100%" onclick="assignReference()">★ Сделать эталоном</button>
 <p id="guide"></p>
@@ -478,6 +478,69 @@ function resetLocal(){
  F=Array.from({length:6},(_,i)=>frame(sample(i)));render()
 }
 const dialog=$('projects')
+const onServer=false
+$('backup').onclick=()=>action(async()=>{
+ if(!await saveLocal())throw Error('Сначала сохрани изменения')
+ const files=[],records=[]
+ for(const item of await readLocal()){
+ const r=onServer?await readLocal(item.id):item
+ function pack(a){
+ const file=a.file
+ if(!(file instanceof Blob))throw Error('Фото недоступно')
+ files.push(file)
+ return {name:file.name,type:file.type,size:file.size}
+ }
+ records.push({...r,frames:r.frames.map(f=>({...pack(f),p:f.p})),music:r.music?pack(r.music):null})
+ }
+ if(!records.length)throw Error('Нет сохранённых проектов')
+ const meta=new TextEncoder().encode(JSON.stringify(records))
+ const header=new DataView(new ArrayBuffer(8))
+ header.setUint32(0,0x4d435431);header.setUint32(4,meta.length)
+ download(new Blob([header,meta,...files]),'MatchCut-'+new Date().toISOString().slice(0,10)+'.matchcut')
+})
+$('archive').onchange=e=>{
+ const file=e.target.files[0];e.target.value=''
+ if(!file)return
+ action(async()=>{
+ const check=v=>{if(!v)throw Error('Файл переноса повреждён или имеет другой формат')}
+ const h=new DataView(await file.slice(0,8).arrayBuffer())
+ check(h.byteLength===8&&h.getUint32(0)===0x4d435431)
+ let offset=8+h.getUint32(4)
+ check(offset<=file.size&&offset<64*1024*1024)
+ const rows=JSON.parse(await file.slice(8,offset).text())
+ check(Array.isArray(rows)&&rows.length)
+ function unpack(a){
+ check(Number.isSafeInteger(a.size)&&a.size>0&&offset+a.size<=file.size)
+ const blob=file.slice(offset,offset+a.size);offset+=a.size
+ return new File([blob],String(a.name),{type:String(a.type)})
+ }
+ for(const r of rows){
+ check(Array.isArray(r.frames)&&r.frames.length&&[1440,1080,1920,608].includes(r.H)&&[0,1,2].includes(r.method)&&[r.idx,r.ref].every(i=>Number.isInteger(i)&&i>=0&&i<r.frames.length))
+ check([r.zoom,r.dx,r.dy].every(Number.isFinite)&&[.1,.2,.5,1,2].includes(+r.time))
+ r.id=crypto.randomUUID();r.name=String(r.name).slice(0,70)+' (импорт)';r.date=Date.now()
+ r.frames=r.frames.map(a=>{
+ check(Array.isArray(a.p)&&a.p.length===r.frames[0].p.length&&a.p.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite)))
+ return {file:unpack(a),p:a.p}
+ })
+ if(r.music)r.music={file:unpack(r.music)}
+ r.fps=r.fps||'30';r.quality=r.quality||'19';r.volume=r.volume??'80'
+ }
+ check(offset===file.size)
+ if(!confirm('Импортировать проектов: '+rows.length+'? Будут созданы отдельные копии.'))return
+ for(const r of rows){
+ for(const [i,f] of r.frames.entries()){
+ const img=await createImageBitmap(f.file,{imageOrientation:'from-image'})
+ if(i===r.ref){const c=canvas(120,120);c.getContext('2d').drawImage(img,0,0,120,120);r.thumb=c.toDataURL('image/jpeg')}
+ img.close()
+ }
+ }
+ if(onServer){for(const r of rows)await storeRecord(r)}
+ else await changeLocal((p,s)=>{for(const r of rows)p.add(r);s.put(rows[0].id,'last')})
+ await listLocal()
+ alert('Добавлено проектов: '+rows.length+'. Выбери нужный в списке.')
+ })
+}
+
 async function listLocal(){
  const records=await readLocal()
  const list=$('savedList');list.replaceChildren()
